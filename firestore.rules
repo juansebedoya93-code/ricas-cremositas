@@ -1,0 +1,100 @@
+rules_version = '2';
+// Reglas de seguridad de Ricas Cremositas. Se publican en Firebase › Firestore Database › Reglas.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function conSesion() { return request.auth != null; }
+    function perfil() { return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data; }
+    function activo() { return conSesion() && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid)) && perfil().activo == true; }
+    function esAdmin() { return activo() && perfil().rol == 'admin'; }
+    function setupHecho() { return exists(/databases/$(database)/documents/config/setup); }
+    function mantId() { return get(/databases/$(database)/documents/config/setup).data.admin; }
+    function texto(v, a, b) { return v is string && v.size() >= a && v.size() <= b; }
+    function cambia() { return request.resource.data.diff(resource.data).affectedKeys(); }
+
+    // La primera cuenta es Mantenimiento (soporte NEXORA): se crea una sola vez, junto con config/setup.
+    match /usuarios/{uid} {
+      allow read: if conSesion() && (request.auth.uid == uid || esAdmin());
+      allow create: if (esAdmin() && request.resource.data.rol in ['admin', 'ventas'] && request.resource.data.activo is bool)
+        || (conSesion() && request.auth.uid == uid && request.resource.data.rol == 'admin' && request.resource.data.activo == true
+          && !setupHecho() && existsAfter(/databases/$(database)/documents/config/setup));
+      allow update: if esAdmin() && (uid != mantId() || request.auth.uid == uid)
+        && request.resource.data.rol in ['admin', 'ventas'] && request.resource.data.activo is bool
+        && request.resource.data.usuario == resource.data.usuario
+        && (uid != request.auth.uid || (request.resource.data.rol == 'admin' && request.resource.data.activo == true));
+      allow delete: if false;
+    }
+    match /config/setup {
+      allow read: if true;
+      allow create: if conSesion() && !setupHecho() && request.resource.data.admin == request.auth.uid
+        && getAfter(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.rol == 'admin';
+      allow update, delete: if false;
+    }
+    // Pedido mínimo y WhatsApp: los usa el catálogo público.
+    match /config/negocio { allow read: if true; allow write: if esAdmin(); }
+    match /config/historia { allow read, write: if esAdmin(); }
+
+    // Sabores: el catálogo los ve sin sesión. Quien vende solo cambia las unidades.
+    match /productos/{id} {
+      allow read: if true;
+      allow create: if esAdmin() && request.resource.data.st is int && request.resource.data.st >= 0 && request.resource.data.get('foto', '').size() < 300000;
+      allow update: if request.resource.data.st is int && request.resource.data.st >= 0 && request.resource.data.get('foto', '').size() < 300000
+        && (esAdmin() || (activo() && cambia().hasOnly(['st'])));
+      allow delete: if false;
+    }
+    // Registro de producción: no se modifica.
+    match /produccion/{id} {
+      allow read: if esAdmin();
+      allow create: if activo() && request.resource.data.por == request.auth.uid && request.resource.data.q is int && request.resource.data.q > 0;
+      allow update, delete: if false;
+    }
+
+    // Clientes: nunca se ven sin sesión. La deuda anterior la escribe el administrador; quien vende solo puede bajarla con un pago.
+    match /clientes/{id} {
+      allow read: if activo();
+      allow create: if activo() && texto(request.resource.data.n, 2, 60) && request.resource.data.sd is int && request.resource.data.sd >= 0 && (esAdmin() || request.resource.data.sd == 0);
+      allow update: if activo() && texto(request.resource.data.n, 2, 60) && request.resource.data.sd is int && request.resource.data.sd >= 0 && (esAdmin() || request.resource.data.sd <= resource.data.sd);
+      allow delete: if esAdmin();
+    }
+    // Puntos Cremositas: solo nombre, municipio y dirección del negocio, para el catálogo.
+    match /puntos/{id} {
+      allow read: if true;
+      allow create, update: if activo() && request.resource.data.keys().hasOnly(['n', 'mun', 'dir']) && texto(request.resource.data.n, 2, 60);
+      allow delete: if activo();
+    }
+
+    match /contadores/pedidos {
+      allow read: if activo();
+      allow create: if activo() && request.resource.data.n == 1001;
+      allow update: if activo() && request.resource.data.n == resource.data.n + 1;
+    }
+    // Pedidos: el número no se repite y lo vendido no cambia. Los pagos solo suben, hasta el total.
+    match /pedidos/{id} {
+      allow read: if activo();
+      allow create: if activo() && id == string(request.resource.data.num)
+        && getAfter(/databases/$(database)/documents/contadores/pedidos).data.n == request.resource.data.num
+        && (!exists(/databases/$(database)/documents/contadores/pedidos) || get(/databases/$(database)/documents/contadores/pedidos).data.n < request.resource.data.num)
+        && request.resource.data.por == request.auth.uid && request.resource.data.e == 'pendiente'
+        && request.resource.data.t is int && request.resource.data.t > 0
+        && request.resource.data.pg is int && request.resource.data.pg >= 0 && request.resource.data.pg <= request.resource.data.t
+        && request.resource.data.debe == request.resource.data.t - request.resource.data.pg
+        && request.resource.data.it is list && request.resource.data.it.size() >= 1 && request.resource.data.it.size() <= 40;
+      allow update: if activo() && resource.data.e != 'cancelado'
+        && cambia().hasOnly(['pg', 'pagos', 'debe', 'e'])
+        && request.resource.data.pg is int && request.resource.data.pg >= resource.data.pg && request.resource.data.pg <= resource.data.t
+        && (request.resource.data.e == resource.data.e || (resource.data.e == 'pendiente' && request.resource.data.e in ['entregado', 'cancelado']))
+        && request.resource.data.debe == (request.resource.data.e == 'cancelado' ? 0 : resource.data.t - request.resource.data.pg);
+      allow delete: if false;
+    }
+
+    // Pedidos del catálogo: cualquiera deja uno con estos datos y este tamaño; solo el equipo los lee.
+    match /solicitudes/{id} {
+      allow create: if request.resource.data.keys().hasOnly(['n', 'cel', 'mun', 'dir', 'it', 'at', 'estado'])
+        && request.resource.data.estado == 'nueva' && request.resource.data.at == request.time
+        && texto(request.resource.data.n, 2, 50) && texto(request.resource.data.cel, 7, 20) && texto(request.resource.data.mun, 2, 30) && texto(request.resource.data.dir, 0, 100)
+        && request.resource.data.it is map && request.resource.data.it.size() >= 1 && request.resource.data.it.size() <= 40;
+      allow read: if activo();
+      allow update: if activo() && resource.data.estado == 'nueva' && cambia().hasOnly(['estado', 'por']) && request.resource.data.estado in ['pasada', 'descartada'];
+      allow delete: if false;
+    }
+  }
+}
